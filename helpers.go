@@ -217,6 +217,18 @@ func requiredMapField(root map[string]any, field, context string) (map[string]an
 	return m, true, nil
 }
 
+func optionalMapField(root map[string]any, field, context string) (map[string]any, error) {
+	value, ok := root[field]
+	if !ok {
+		return nil, nil
+	}
+	m, ok := value.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("%s field %q must be an object", context, field)
+	}
+	return m, nil
+}
+
 func mapValueOrNil(v any) map[string]any {
 	switch t := v.(type) {
 	case map[string]any:

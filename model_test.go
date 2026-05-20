@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -107,6 +108,9 @@ func TestParsePreservesResponseHTTPBindings(t *testing.T) {
 			t.Fatalf("%s location = %q, want %q; bindings %#v", member, got, location, seen)
 		}
 	}
+	if got, want := op.ResponseMediaType, "application/octet-stream"; got != want {
+		t.Fatalf("response media = %q, want %q", got, want)
+	}
 }
 
 func TestParsePreservesProtocolDistinctOperationPaths(t *testing.T) {
@@ -195,6 +199,37 @@ func TestParseRejectsMalformedSmithy(t *testing.T) {
 				"smithy.api#http": map[string]any{"method": "POST", "uri": "/broken", "code": float64(200)},
 			}},
 		}}, want: "missing input shape"},
+		{name: "malformed service operations", raw: map[string]any{"smithy": "2.0", "shapes": map[string]any{
+			"example#Svc": serviceShapeAny("Svc", "restJson1", map[string]any{"target": "example#Op"}),
+			"example#Op":  map[string]any{"type": "operation", "traits": map[string]any{"smithy.api#http": map[string]any{"method": "POST", "uri": "/ok"}}},
+		}}, want: `service field "operations" must be a list`},
+		{name: "malformed operation input", raw: map[string]any{"smithy": "2.0", "shapes": map[string]any{
+			"example#Svc": serviceShape("Svc", "restJson1", []any{ref("example#Op")}),
+			"example#Op":  map[string]any{"type": "operation", "input": "example#Input", "traits": map[string]any{"smithy.api#http": map[string]any{"method": "POST", "uri": "/bad"}}},
+		}}, want: "input must target"},
+		{name: "output non structure", raw: map[string]any{"smithy": "2.0", "shapes": map[string]any{
+			"example#Svc":    serviceShape("Svc", "restJson1", []any{ref("example#Op")}),
+			"example#Op":     map[string]any{"type": "operation", "output": ref("example#String"), "traits": map[string]any{"smithy.api#http": map[string]any{"method": "GET", "uri": "/bad"}}},
+			"example#String": map[string]any{"type": "string"},
+		}}, want: "output shape"},
+		{name: "input members malformed", raw: map[string]any{"smithy": "2.0", "shapes": map[string]any{
+			"example#Svc":   serviceShape("Svc", "restJson1", []any{ref("example#Op")}),
+			"example#Op":    map[string]any{"type": "operation", "input": ref("example#Input"), "traits": map[string]any{"smithy.api#http": map[string]any{"method": "POST", "uri": "/bad"}}},
+			"example#Input": map[string]any{"type": "structure", "members": "bad"},
+		}}, want: "members"},
+		{name: "input member malformed", raw: map[string]any{"smithy": "2.0", "shapes": map[string]any{
+			"example#Svc":   serviceShape("Svc", "restJson1", []any{ref("example#Op")}),
+			"example#Op":    map[string]any{"type": "operation", "input": ref("example#Input"), "traits": map[string]any{"smithy.api#http": map[string]any{"method": "POST", "uri": "/bad"}}},
+			"example#Input": map[string]any{"type": "structure", "members": map[string]any{"Bad": "member"}},
+		}}, want: "member"},
+		{name: "resource cycle", raw: map[string]any{"smithy": "2.0", "shapes": map[string]any{
+			"example#Svc": serviceShapeWithResources("Svc", "restJson1", []any{ref("example#Resource")}),
+			"example#Resource": map[string]any{
+				"type":      "resource",
+				"resources": []any{ref("example#Resource")},
+			},
+		}}, want: "resource cycle"},
+		{name: "resource depth limit", raw: resourceDepthFixture(130), want: "maximum depth"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := awssmithy.Parse(mustJSON(t, tc.raw))
@@ -371,10 +406,16 @@ func lambdaInvokeFixture() map[string]any {
 }
 
 func serviceShape(name, protocol string, operations []any) map[string]any {
-	return map[string]any{
-		"type":       "service",
-		"version":    "2010-03-31",
-		"operations": operations,
+	if operations == nil {
+		return serviceShapeAny(name, protocol, nil)
+	}
+	return serviceShapeAny(name, protocol, operations)
+}
+
+func serviceShapeAny(name, protocol string, operations any) map[string]any {
+	raw := map[string]any{
+		"type":    "service",
+		"version": "2010-03-31",
 		"traits": map[string]any{
 			"aws.api#service": map[string]any{
 				"sdkId":          name,
@@ -385,6 +426,31 @@ func serviceShape(name, protocol string, operations []any) map[string]any {
 			"aws.protocols#" + protocol: map[string]any{},
 		},
 	}
+	if operations != nil {
+		raw["operations"] = operations
+	}
+	return raw
+}
+
+func serviceShapeWithResources(name, protocol string, resources []any) map[string]any {
+	raw := serviceShape(name, protocol, nil)
+	raw["resources"] = resources
+	return raw
+}
+
+func resourceDepthFixture(depth int) map[string]any {
+	shapes := map[string]any{
+		"example#Svc": serviceShapeWithResources("Svc", "restJson1", []any{ref("example#R0")}),
+	}
+	for i := 0; i < depth; i++ {
+		id := "example#R" + strconv.Itoa(i)
+		resource := map[string]any{"type": "resource"}
+		if i+1 < depth {
+			resource["resources"] = []any{ref("example#R" + strconv.Itoa(i+1))}
+		}
+		shapes[id] = resource
+	}
+	return map[string]any{"smithy": "2.0", "shapes": shapes}
 }
 
 func ref(target string) map[string]any {

@@ -25,6 +25,8 @@ var supportedAWSProtocols = []string{
 	ProtocolAWSJSON11,
 }
 
+const maxResourceDepth = 128
+
 // Model is a parsed AWS Smithy JSON service model. It preserves Smithy
 // protocol metadata directly instead of treating the service as OpenAPI.
 type Model struct {
@@ -163,6 +165,9 @@ func (p *modelParser) parse() (*Model, error) {
 	}
 	for _, id := range sortedKeys(shapes) {
 		rawShape := mapValueOrNil(shapes[id])
+		if rawShape == nil {
+			return nil, fmt.Errorf("shape %q must be an object", id)
+		}
 		model.Shapes[id] = &Shape{
 			ID:     id,
 			Type:   stringValue(rawShape["type"]),
@@ -248,11 +253,10 @@ func (p *modelParser) serviceOperations() ([]*Operation, error) {
 func serviceOperationIDs(shapes map[string]any, service map[string]any) ([]string, error) {
 	seen := map[string]bool{}
 	var out []string
-	var addRef func(ref any) error
-	addRef = func(ref any) error {
+	addRef := func(ref any, context string) error {
 		target := targetValue(ref)
 		if target == "" {
-			return nil
+			return fmt.Errorf("%s must target a Smithy shape", context)
 		}
 		shape := mapValueOrNil(shapes[target])
 		if shape == nil {
@@ -267,38 +271,77 @@ func serviceOperationIDs(shapes map[string]any, service map[string]any) ([]strin
 		}
 		return nil
 	}
-	for _, ref := range sliceValueOrNil(service["operations"]) {
-		if err := addRef(ref); err != nil {
+	operationRefs, err := refListField(service, "operations", "service")
+	if err != nil {
+		return nil, err
+	}
+	for _, ref := range operationRefs {
+		if err := addRef(ref, "service operation reference"); err != nil {
 			return nil, err
 		}
 	}
-	var walkResource func(string) error
-	walkResource = func(id string) error {
+	visiting := map[string]bool{}
+	visited := map[string]bool{}
+	var walkResource func(string, int) error
+	walkResource = func(id string, depth int) error {
+		if id == "" {
+			return fmt.Errorf("service resource reference must target a Smithy shape")
+		}
+		if depth > maxResourceDepth {
+			return fmt.Errorf("resource traversal exceeded maximum depth %d at %q", maxResourceDepth, id)
+		}
+		if visiting[id] {
+			return fmt.Errorf("resource cycle detected at %q", id)
+		}
+		if visited[id] {
+			return nil
+		}
 		resource := mapValueOrNil(shapes[id])
 		if resource == nil {
 			return fmt.Errorf("service references missing resource %q", id)
 		}
+		if stringValue(resource["type"]) != "resource" {
+			return fmt.Errorf("service target %q is not a resource", id)
+		}
+		visiting[id] = true
+		defer delete(visiting, id)
 		for _, key := range []string{"operations", "collectionOperations"} {
-			for _, ref := range sliceValueOrNil(resource[key]) {
-				if err := addRef(ref); err != nil {
+			refs, err := refListField(resource, key, "resource "+id)
+			if err != nil {
+				return err
+			}
+			for _, ref := range refs {
+				if err := addRef(ref, "resource "+id+" "+key+" reference"); err != nil {
 					return err
 				}
 			}
 		}
 		for _, key := range []string{"put", "create", "read", "update", "delete", "list"} {
-			if err := addRef(resource[key]); err != nil {
+			if _, ok := resource[key]; !ok {
+				continue
+			}
+			if err := addRef(resource[key], "resource "+id+" "+key+" reference"); err != nil {
 				return err
 			}
 		}
-		for _, ref := range sliceValueOrNil(resource["resources"]) {
-			if err := walkResource(targetValue(ref)); err != nil {
+		resourceRefs, err := refListField(resource, "resources", "resource "+id)
+		if err != nil {
+			return err
+		}
+		for _, ref := range resourceRefs {
+			if err := walkResource(targetValue(ref), depth+1); err != nil {
 				return err
 			}
 		}
+		visited[id] = true
 		return nil
 	}
-	for _, ref := range sliceValueOrNil(service["resources"]) {
-		if err := walkResource(targetValue(ref)); err != nil {
+	resourceRefs, err := refListField(service, "resources", "service")
+	if err != nil {
+		return nil, err
+	}
+	for _, ref := range resourceRefs {
+		if err := walkResource(targetValue(ref), 0); err != nil {
 			return nil, err
 		}
 	}
@@ -375,8 +418,14 @@ func (p *modelParser) parseOperation(id string) (*Operation, error) {
 }
 
 func (p *modelParser) operationTarget(operationID string, operation map[string]any, key string) (string, error) {
+	if _, ok := operation[key]; !ok {
+		return "", nil
+	}
 	target := targetValue(operation[key])
 	if target == "" || target == "smithy.api#Unit" {
+		if target == "" {
+			return "", fmt.Errorf("operation %q %s must target a Smithy shape", localName(operationID), key)
+		}
 		return target, nil
 	}
 	if _, ok := p.rawShapes[target]; !ok && preludeSchema(target) == nil {
@@ -393,9 +442,15 @@ func (p *modelParser) bindInput(op *Operation) error {
 	if stringValue(input["type"]) != "structure" {
 		return fmt.Errorf("input shape %q must be a structure", op.Input)
 	}
-	members := mapValueOrNil(input["members"])
+	members, err := optionalMapField(input, "members", "input shape "+op.Input)
+	if err != nil {
+		return err
+	}
 	for _, name := range sortedKeys(members) {
 		member := mapValueOrNil(members[name])
+		if member == nil {
+			return fmt.Errorf("input shape %q member %q must be an object", op.Input, name)
+		}
 		binding := memberBinding(name, member)
 		switch binding.Location {
 		case "path", "query", "queryParams", "header", "prefixHeaders":
@@ -437,11 +492,17 @@ func (p *modelParser) bindOutput(op *Operation) error {
 	}
 	output := mapValueOrNil(p.rawShapes[op.Output])
 	if stringValue(output["type"]) != "structure" {
-		return nil
+		return fmt.Errorf("output shape %q must be a structure", op.Output)
 	}
-	members := mapValueOrNil(output["members"])
+	members, err := optionalMapField(output, "members", "output shape "+op.Output)
+	if err != nil {
+		return err
+	}
 	for _, name := range sortedKeys(members) {
 		member := mapValueOrNil(members[name])
+		if member == nil {
+			return fmt.Errorf("output shape %q member %q must be an object", op.Output, name)
+		}
 		binding := memberBinding(name, member)
 		switch binding.Location {
 		case "header", "prefixHeaders", "payload":
@@ -516,6 +577,15 @@ func (p *modelParser) requestMediaType(input string) string {
 }
 
 func (p *modelParser) responseMediaType(output string) string {
+	if output != "" && output != "smithy.api#Unit" {
+		raw := mapValueOrNil(p.rawShapes[output])
+		for _, memberValue := range mapValueOrNil(raw["members"]) {
+			member := mapValueOrNil(memberValue)
+			if hasTrait(member, "smithy.api#httpPayload") && isBlobTarget(p.rawShapes, targetValue(member)) {
+				return "application/octet-stream"
+			}
+		}
+	}
 	if p.model.Protocol == ProtocolRestXML {
 		return "application/xml"
 	}
@@ -560,4 +630,21 @@ func cloneStringMap(in map[string]string) map[string]string {
 		out[key] = value
 	}
 	return out
+}
+
+func refListField(root map[string]any, field, context string) ([]any, error) {
+	value, ok := root[field]
+	if !ok {
+		return nil, nil
+	}
+	refs, ok := value.([]any)
+	if !ok {
+		return nil, fmt.Errorf("%s field %q must be a list", context, field)
+	}
+	for i, ref := range refs {
+		if targetValue(ref) == "" {
+			return nil, fmt.Errorf("%s field %q item %d must target a Smithy shape", context, field, i)
+		}
+	}
+	return refs, nil
 }
