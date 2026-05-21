@@ -7,69 +7,33 @@ import (
 	"strings"
 )
 
-var identifierRE = regexp.MustCompile(`[^A-Za-z0-9_]+`)
-
-func primitiveSchema(typ string) map[string]any {
-	switch typ {
-	case "blob":
-		return map[string]any{"type": "string", "format": "binary"}
-	case "boolean":
-		return map[string]any{"type": "boolean"}
-	case "byte", "short", "integer", "intEnum":
-		return map[string]any{"type": "integer", "format": "int32"}
-	case "long", "bigInteger":
-		return map[string]any{"type": "integer", "format": "int64"}
-	case "float":
-		return map[string]any{"type": "number", "format": "float"}
-	case "double", "bigDecimal":
-		return map[string]any{"type": "number", "format": "double"}
-	case "string":
-		return map[string]any{"type": "string"}
-	case "timestamp":
-		return map[string]any{"type": "string", "format": "date-time"}
-	case "document":
-		return map[string]any{"type": "object", "additionalProperties": true}
-	default:
-		return nil
-	}
+var smithyPreludeShapes = map[string]bool{
+	"smithy.api#Unit":             true,
+	"smithy.api#Blob":             true,
+	"smithy.api#PrimitiveBlob":    true,
+	"smithy.api#Boolean":          true,
+	"smithy.api#PrimitiveBoolean": true,
+	"smithy.api#Byte":             true,
+	"smithy.api#PrimitiveByte":    true,
+	"smithy.api#Short":            true,
+	"smithy.api#PrimitiveShort":   true,
+	"smithy.api#Integer":          true,
+	"smithy.api#PrimitiveInteger": true,
+	"smithy.api#Long":             true,
+	"smithy.api#PrimitiveLong":    true,
+	"smithy.api#Float":            true,
+	"smithy.api#PrimitiveFloat":   true,
+	"smithy.api#Double":           true,
+	"smithy.api#PrimitiveDouble":  true,
+	"smithy.api#BigInteger":       true,
+	"smithy.api#BigDecimal":       true,
+	"smithy.api#String":           true,
+	"smithy.api#Timestamp":        true,
+	"smithy.api#Document":         true,
 }
 
-func preludeSchema(id string) map[string]any {
-	if !strings.HasPrefix(id, "smithy.api#") {
-		return nil
-	}
-	switch strings.TrimPrefix(id, "smithy.api#") {
-	case "Unit":
-		return map[string]any{"type": "object", "additionalProperties": false}
-	case "Blob", "PrimitiveBlob":
-		return primitiveSchema("blob")
-	case "Boolean", "PrimitiveBoolean":
-		return primitiveSchema("boolean")
-	case "Byte", "PrimitiveByte":
-		return primitiveSchema("byte")
-	case "Short", "PrimitiveShort":
-		return primitiveSchema("short")
-	case "Integer", "PrimitiveInteger":
-		return primitiveSchema("integer")
-	case "Long", "PrimitiveLong":
-		return primitiveSchema("long")
-	case "Float", "PrimitiveFloat":
-		return primitiveSchema("float")
-	case "Double", "PrimitiveDouble":
-		return primitiveSchema("double")
-	case "BigInteger":
-		return primitiveSchema("bigInteger")
-	case "BigDecimal":
-		return primitiveSchema("bigDecimal")
-	case "String":
-		return primitiveSchema("string")
-	case "Timestamp":
-		return primitiveSchema("timestamp")
-	case "Document":
-		return primitiveSchema("document")
-	default:
-		return nil
-	}
+func isPreludeShape(id string) bool {
+	return smithyPreludeShapes[id]
 }
 
 func splitSmithyURI(uri string) (string, map[string]string, []string) {
@@ -146,33 +110,6 @@ func sortedKeysStringMap(m map[string]string) []string {
 	return keys
 }
 
-func enumValues(shape map[string]any) []any {
-	if values := sliceValueOrNil(traits(shape)["smithy.api#enum"]); len(values) > 0 {
-		out := make([]any, 0, len(values))
-		for _, value := range values {
-			item := mapValueOrNil(value)
-			if enumValue := stringValue(item["value"]); enumValue != "" {
-				out = append(out, enumValue)
-			}
-		}
-		return out
-	}
-	if stringValue(shape["type"]) != "enum" && stringValue(shape["type"]) != "intEnum" {
-		return nil
-	}
-	members := mapValueOrNil(shape["members"])
-	out := make([]any, 0, len(members))
-	for _, name := range sortedKeys(members) {
-		member := mapValueOrNil(members[name])
-		if value, ok := traits(member)["smithy.api#enumValue"]; ok {
-			out = append(out, value)
-			continue
-		}
-		out = append(out, name)
-	}
-	return out
-}
-
 func traits(shape map[string]any) map[string]any {
 	return mapValueOrNil(shape["traits"])
 }
@@ -191,18 +128,6 @@ func cleanDocumentation(s string) string {
 	s = regexp.MustCompile(`<[^>]+>`).ReplaceAllString(s, " ")
 	s = regexp.MustCompile(`\s+`).ReplaceAllString(s, " ")
 	return strings.TrimSpace(s)
-}
-
-func summaryFromDocumentation(s string) string {
-	if s == "" {
-		return ""
-	}
-	for _, sep := range []string{". ", "? ", "! "} {
-		if idx := strings.Index(s, sep); idx > 0 {
-			return strings.TrimSpace(s[:idx+1])
-		}
-	}
-	return s
 }
 
 func requiredMapField(root map[string]any, field, context string) (map[string]any, bool, error) {
@@ -245,20 +170,6 @@ func sliceValueOrNil(v any) []any {
 	default:
 		return nil
 	}
-}
-
-func stringSlice(v any) []string {
-	items := sliceValueOrNil(v)
-	if len(items) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(items))
-	for _, item := range items {
-		if value := stringValue(item); value != "" {
-			out = append(out, value)
-		}
-	}
-	return out
 }
 
 func stringValue(v any) string {
@@ -308,22 +219,6 @@ func localName(id string) string {
 	return id
 }
 
-func sanitizeIdentifier(s string) string {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return ""
-	}
-	s = identifierRE.ReplaceAllString(s, "_")
-	s = strings.Trim(s, "_")
-	if s == "" {
-		return ""
-	}
-	if s[0] >= '0' && s[0] <= '9' {
-		s = "_" + s
-	}
-	return s
-}
-
 func firstNonEmpty(values ...string) string {
 	for _, value := range values {
 		if strings.TrimSpace(value) != "" {
@@ -331,12 +226,4 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
-}
-
-func cloneMap(in map[string]any) map[string]any {
-	out := make(map[string]any, len(in))
-	for key, value := range in {
-		out[key] = value
-	}
-	return out
 }

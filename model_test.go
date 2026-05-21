@@ -453,6 +453,41 @@ func resourceDepthFixture(depth int) map[string]any {
 	return map[string]any{"smithy": "2.0", "shapes": shapes}
 }
 
+func TestModelServerURL(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		endpointPrefix string
+		signingName    string
+		awsServiceID   string
+		want           string
+	}{
+		{name: "endpoint prefix", endpointPrefix: "lambda", want: "https://lambda.{region}.amazonaws.com"},
+		{name: "signing name fallback", signingName: "s3", want: "https://s3.{region}.amazonaws.com"},
+		{name: "aws service id fallback", awsServiceID: "DynamoDB", want: "https://dynamodb.{region}.amazonaws.com"},
+		{name: "all empty fallback", want: "https://service.{region}.amazonaws.com"},
+		{name: "endpoint prefix wins over signing name", endpointPrefix: "ep", signingName: "sn", want: "https://ep.{region}.amazonaws.com"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &awssmithy.Model{
+				EndpointPrefix: tc.endpointPrefix,
+				SigningName:    tc.signingName,
+				AWSServiceID:   tc.awsServiceID,
+			}
+			if got := m.ServerURL(); got != tc.want {
+				t.Fatalf("ServerURL() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("nil model", func(t *testing.T) {
+		var m *awssmithy.Model
+		if got := m.ServerURL(); got != "" {
+			t.Fatalf("nil ServerURL() = %q, want empty", got)
+		}
+	})
+}
+
+
 func ref(target string) map[string]any {
 	return map[string]any{"target": target}
 }

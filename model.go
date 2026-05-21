@@ -428,7 +428,7 @@ func (p *modelParser) operationTarget(operationID string, operation map[string]a
 		}
 		return target, nil
 	}
-	if _, ok := p.rawShapes[target]; !ok && preludeSchema(target) == nil {
+	if _, ok := p.rawShapes[target]; !ok && !isPreludeShape(target) {
 		return "", fmt.Errorf("operation %q references missing %s shape %q", localName(operationID), key, target)
 	}
 	return target, nil
