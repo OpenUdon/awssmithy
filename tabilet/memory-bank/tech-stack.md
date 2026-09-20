@@ -31,7 +31,7 @@ workspace exists and does not list `../awssmithy`.
 
 - Public repo guidance belongs in README after the standalone module is
   initialized.
-- Private planning and milestone state lives in `memory-bank/` through the
+- Private planning and milestone state lives in `tabilet/memory-bank/` through the
   `../tofu/awssmithy` symlinked harness.
 - Keep generated, downloaded, or cached provider model files out of the public
   repository unless they are deliberate fixtures.
